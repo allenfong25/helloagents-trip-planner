@@ -76,7 +76,20 @@
                 </div>
                 <div class="info-item">
                   <span class="info-label">💡 建议:</span>
-                  <span class="info-value">{{ tripPlan.overall_suggestions }}</span>
+                  <div class="suggestion-groups">
+                    <div
+                      v-for="section in categorizedSuggestions"
+                      :key="section.title"
+                      class="suggestion-group"
+                    >
+                      <div class="suggestion-title">{{ section.title }}</div>
+                      <ul class="suggestion-list">
+                        <li v-for="(item, idx) in section.items" :key="`${section.title}-${idx}`">
+                          {{ item }}
+                        </li>
+                      </ul>
+                    </div>
+                  </div>
                 </div>
               </div>
             </a-card>
@@ -111,6 +124,11 @@
           <!-- 右侧:地图 -->
           <div class="right-map">
             <a-card id="map" title="📍 景点地图" :bordered="false" class="map-card">
+              <div v-if="mapLoadError" class="map-error">
+                <div class="map-error-title">地图加载失败</div>
+                <div class="map-error-text">{{ mapLoadError }}</div>
+                <div class="map-error-hint">请检查 `frontend/.env` 中 `VITE_AMAP_WEB_KEY` 是否为高德 Web 端(JS API) Key。</div>
+              </div>
               <div id="amap-container" style="width: 100%; height: 100%"></div>
             </a-card>
           </div>
@@ -308,7 +326,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, nextTick } from 'vue'
+import { ref, onMounted, nextTick, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { DownOutlined } from '@ant-design/icons-vue'
@@ -325,6 +343,8 @@ const attractionPhotos = ref<Record<string, string>>({})
 const activeSection = ref('overview')
 const activeDays = ref<number[]>([0]) // 默认展开第一天
 let map: any = null
+const mapLoadError = ref('')
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || ''
 
 onMounted(async () => {
   const data = sessionStorage.getItem('tripPlan')
@@ -424,6 +444,43 @@ const getMealLabel = (type: string): string => {
   return labels[type] || type
 }
 
+const splitSuggestionItems = (text: string): string[] => {
+  if (!text || !text.trim()) return []
+  const normalized = text.replace(/\r\n/g, '\n').trim()
+  const numbered = normalized.split(/(?=\d+[\.、])/).map(s => s.trim()).filter(Boolean)
+  const parts = numbered.length > 1 ? numbered : normalized.split(/\n+/).map(s => s.trim()).filter(Boolean)
+  return parts.map(item => item.replace(/^\d+[\.、]\s*/, '').trim()).filter(Boolean)
+}
+
+const categorizeSuggestion = (item: string): string => {
+  if (/天气|温差|保暖|穿|防晒|降温|升温/.test(item)) return '天气与穿搭'
+  if (/预约|门票|购票|实名|官网|公众号|开放时间/.test(item)) return '预约与门票'
+  if (/交通|地铁|公交|打车|路线|步行|乘车/.test(item)) return '交通出行'
+  if (/美食|餐|吃|小吃|口味|餐厅/.test(item)) return '餐饮建议'
+  if (/预算|费用|花费|消费|价格/.test(item)) return '预算提醒'
+  if (/注意|建议|提醒|其他|安全|文物|鞋|补水/.test(item)) return '注意事项'
+  return '其他建议'
+}
+
+const categorizedSuggestions = computed(() => {
+  const raw = tripPlan.value?.overall_suggestions || ''
+  const items = splitSuggestionItems(raw)
+  if (!items.length) return []
+
+  const order = ['天气与穿搭', '预约与门票', '交通出行', '餐饮建议', '预算提醒', '注意事项', '其他建议']
+  const groups = new Map<string, string[]>()
+
+  items.forEach(item => {
+    const category = categorizeSuggestion(item)
+    if (!groups.has(category)) groups.set(category, [])
+    groups.get(category)!.push(item)
+  })
+
+  return order
+    .filter(title => groups.has(title))
+    .map(title => ({ title, items: groups.get(title)! }))
+})
+
 // 加载所有景点图片
 const loadAttractionPhotos = async () => {
   if (!tripPlan.value) return
@@ -432,7 +489,8 @@ const loadAttractionPhotos = async () => {
 
   tripPlan.value.days.forEach(day => {
     day.attractions.forEach(attraction => {
-      const promise = fetch(`http://localhost:8000/api/poi/photo?name=${encodeURIComponent(attraction.name)}`)
+      const photoApiUrl = `${API_BASE_URL}/api/poi/photo?name=${encodeURIComponent(attraction.name)}`
+      const promise = fetch(photoApiUrl)
         .then(res => res.json())
         .then(data => {
           if (data.success && data.data.photo_url) {
@@ -832,8 +890,32 @@ const restoreMap = () => {
 // 初始化地图
 const initMap = async () => {
   try {
+    mapLoadError.value = ''
+    const amapKey = import.meta.env.VITE_AMAP_WEB_KEY
+    const securityJsCode = import.meta.env.VITE_AMAP_SECURITY_CODE
+
+    if (!amapKey) {
+      mapLoadError.value = '未配置高德地图 Key。'
+      return
+    }
+
+    const mapContainer = document.getElementById('amap-container')
+    if (!mapContainer) {
+      mapLoadError.value = '地图容器不存在。'
+      return
+    }
+
+    if (securityJsCode) {
+      ;(window as any)._AMapSecurityConfig = { securityJsCode }
+    }
+
+    if (map) {
+      map.destroy()
+      map = null
+    }
+
     const AMap = await AMapLoader.load({
-      key: '25dfaf050fe024803e96badd370e8029', // 高德地图Web服务API Key
+      key: amapKey, // 高德地图 Web 端(JS API) Key
       version: '2.0',
       plugins: ['AMap.Marker', 'AMap.Polyline', 'AMap.InfoWindow']
     })
@@ -849,9 +931,10 @@ const initMap = async () => {
     addAttractionMarkers(AMap)
 
     message.success('地图加载成功')
-  } catch (error) {
+  } catch (error: any) {
     console.error('地图加载失败:', error)
-    message.error('地图加载失败')
+    mapLoadError.value = error?.message || '未知错误'
+    message.error('地图加载失败，请检查前端高德 Key 配置')
   }
 }
 
@@ -1203,6 +1286,33 @@ const drawRoutes = (AMap: any, attractions: any[]) => {
   line-height: 1.6;
 }
 
+.suggestion-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.suggestion-group {
+  background: #f8faff;
+  border: 1px solid #e6ecff;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.suggestion-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #3a5ad9;
+  margin-bottom: 6px;
+}
+
+.suggestion-list {
+  margin: 0;
+  padding-left: 18px;
+  color: #333;
+  line-height: 1.7;
+}
+
 /* 预算卡片 */
 .budget-card {
   height: fit-content;
@@ -1264,6 +1374,35 @@ const drawRoutes = (AMap: any, attractions: any[]) => {
 .map-card :deep(.ant-card-body) {
   height: calc(100% - 57px);
   padding: 0;
+  position: relative;
+}
+
+.map-error {
+  position: absolute;
+  z-index: 2;
+  top: 12px;
+  left: 12px;
+  right: 12px;
+  background: rgba(255, 244, 244, 0.95);
+  border: 1px solid #ffd2d2;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.map-error-title {
+  color: #b42318;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.map-error-text {
+  color: #912018;
+  margin-bottom: 2px;
+}
+
+.map-error-hint {
+  color: #6c757d;
+  font-size: 12px;
 }
 
 /* 每日行程卡片 */
@@ -1431,4 +1570,3 @@ const drawRoutes = (AMap: any, attractions: any[]) => {
   }
 }
 </style>
-

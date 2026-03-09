@@ -21,6 +21,8 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.get_cors_origins_list(),
+    # 兼容本地开发常见来源（localhost / 127.0.0.1 / [::1] + 任意端口）
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -96,4 +98,3 @@ if __name__ == "__main__":
         port=settings.port,
         reload=True
     )
-
