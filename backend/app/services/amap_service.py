@@ -1,7 +1,10 @@
 """高德地图MCP服务封装"""
 
+import json
+import re
+from pathlib import Path
 from typing import List, Dict, Any, Optional
-from hello_agents.tools import MCPTool
+from .mcp_compat import MCPTool
 from ..config import get_settings
 from ..models.schemas import Location, POIInfo, WeatherInfo
 
@@ -24,12 +27,27 @@ def get_amap_mcp_tool() -> MCPTool:
         if not settings.amap_api_key:
             raise ValueError("高德地图API Key未配置,请在.env文件中设置AMAP_API_KEY")
         
+        # 为 uvx 指定项目内可写目录，避免在受限环境写入用户目录失败
+        project_root = Path(__file__).resolve().parents[2]
+        mcp_home = project_root / ".mcp-home"
+        uv_cache = project_root / ".uv-cache"
+        xdg_cache = project_root / ".xdg-cache"
+        xdg_data = project_root / ".xdg-data"
+        for p in (mcp_home, uv_cache, xdg_cache, xdg_data):
+            p.mkdir(parents=True, exist_ok=True)
+
         # 创建MCP工具
         _amap_mcp_tool = MCPTool(
             name="amap",
             description="高德地图服务,支持POI搜索、路线规划、天气查询等功能",
             server_command=["uvx", "amap-mcp-server"],
-            env={"AMAP_MAPS_API_KEY": settings.amap_api_key},
+            env={
+                "AMAP_MAPS_API_KEY": settings.amap_api_key,
+                "HOME": str(mcp_home),
+                "UV_CACHE_DIR": str(uv_cache),
+                "XDG_CACHE_HOME": str(xdg_cache),
+                "XDG_DATA_HOME": str(xdg_data),
+            },
             auto_expand=True  # 自动展开为独立工具
         )
         
@@ -43,7 +61,14 @@ def get_amap_mcp_tool() -> MCPTool:
                 print(f"     - {tool.get('name', 'unknown')}")
             if len(_amap_mcp_tool._available_tools) > 5:
                 print(f"     ... 还有 {len(_amap_mcp_tool._available_tools) - 5} 个工具")
-    
+        else:
+            raise RuntimeError(
+                "高德MCP工具加载失败: 未发现可用工具。"
+                "常见原因: 1) 运行环境无法联网访问 pypi.org 或高德API; "
+                "2) `uvx amap-mcp-server` 下载/启动失败; "
+                "3) AMAP_API_KEY 无效或未开通 Web 服务权限。"
+            )
+
     return _amap_mcp_tool
 
 
@@ -53,6 +78,25 @@ class AmapService:
     def __init__(self):
         """初始化服务"""
         self.mcp_tool = get_amap_mcp_tool()
+
+    @staticmethod
+    def _extract_json_payload(result: Any) -> Optional[Any]:
+        """从 MCPTool 的文本结果中提取 JSON 载荷。"""
+        if isinstance(result, (dict, list)):
+            return result
+
+        if not isinstance(result, str):
+            return None
+
+        # 兼容 "工具 xxx 执行结果:\n{...}" 这类文本前缀
+        match = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", result)
+        if not match:
+            return None
+
+        try:
+            return json.loads(match.group(1))
+        except json.JSONDecodeError:
+            return None
     
     def search_poi(self, keywords: str, city: str, citylimit: bool = True) -> List[POIInfo]:
         """
@@ -111,9 +155,31 @@ class AmapService:
             })
             
             print(f"天气查询结果: {result[:200]}...")
-            
-            # TODO: 解析实际的天气数据
-            return []
+
+            payload = self._extract_json_payload(result)
+            if not isinstance(payload, dict):
+                return []
+
+            forecasts = payload.get("forecasts")
+            if not isinstance(forecasts, list):
+                return []
+
+            weather_list: List[WeatherInfo] = []
+            for item in forecasts:
+                if not isinstance(item, dict):
+                    continue
+                weather_list.append(
+                    WeatherInfo(
+                        date=str(item.get("date", "")),
+                        day_weather=str(item.get("dayweather", "")),
+                        night_weather=str(item.get("nightweather", "")),
+                        day_temp=item.get("daytemp", 0),
+                        night_temp=item.get("nighttemp", 0),
+                        wind_direction=str(item.get("daywind", "")),
+                        wind_power=str(item.get("daypower", "")),
+                    )
+                )
+            return weather_list
             
         except Exception as e:
             print(f"❌ 天气查询失败: {str(e)}")
@@ -238,9 +304,6 @@ class AmapService:
             print(f"POI详情结果: {result[:200]}...")
 
             # 解析结果并提取图片
-            import json
-            import re
-
             # 尝试从结果中提取JSON
             json_match = re.search(r'\{.*\}', result, re.DOTALL)
             if json_match:
@@ -266,4 +329,3 @@ def get_amap_service() -> AmapService:
         _amap_service = AmapService()
     
     return _amap_service
-

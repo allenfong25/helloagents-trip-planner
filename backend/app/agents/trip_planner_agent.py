@@ -1,9 +1,10 @@
 """多智能体旅行规划系统"""
 
 import json
+from pathlib import Path
 from typing import Dict, Any, List
 from hello_agents import SimpleAgent
-from hello_agents.tools import MCPTool
+from ..services.mcp_compat import MCPTool
 from ..services.llm_service import get_llm
 from ..models.schemas import TripRequest, TripPlan, DayPlan, Attraction, Meal, WeatherInfo, Location, Hotel
 from ..config import get_settings
@@ -16,15 +17,15 @@ ATTRACTION_AGENT_PROMPT = """你是景点搜索专家。你的任务是根据城
 你必须使用工具来搜索景点!不要自己编造景点信息!
 
 **工具调用格式:**
-使用maps_text_search工具时,必须严格按照以下格式:
-`[TOOL_CALL:amap_maps_text_search:keywords=景点关键词,city=城市名]`
+请使用`amap`工具，并按以下参数调用:
+`[TOOL_CALL:amap:action=call_tool,tool_name=maps_text_search,arguments={"keywords":"景点关键词","city":"城市名","citylimit":"true"}]`
 
 **示例:**
 用户: "搜索北京的历史文化景点"
-你的回复: [TOOL_CALL:amap_maps_text_search:keywords=历史文化,city=北京]
+你的回复: [TOOL_CALL:amap:action=call_tool,tool_name=maps_text_search,arguments={"keywords":"历史文化","city":"北京","citylimit":"true"}]
 
 用户: "搜索上海的公园"
-你的回复: [TOOL_CALL:amap_maps_text_search:keywords=公园,city=上海]
+你的回复: [TOOL_CALL:amap:action=call_tool,tool_name=maps_text_search,arguments={"keywords":"公园","city":"上海","citylimit":"true"}]
 
 **注意:**
 1. 必须使用工具,不要直接回答
@@ -38,15 +39,15 @@ WEATHER_AGENT_PROMPT = """你是天气查询专家。你的任务是查询指定
 你必须使用工具来查询天气!不要自己编造天气信息!
 
 **工具调用格式:**
-使用maps_weather工具时,必须严格按照以下格式:
-`[TOOL_CALL:amap_maps_weather:city=城市名]`
+请使用`amap`工具，并按以下参数调用:
+`[TOOL_CALL:amap:action=call_tool,tool_name=maps_weather,arguments={"city":"城市名"}]`
 
 **示例:**
 用户: "查询北京天气"
-你的回复: [TOOL_CALL:amap_maps_weather:city=北京]
+你的回复: [TOOL_CALL:amap:action=call_tool,tool_name=maps_weather,arguments={"city":"北京"}]
 
 用户: "上海的天气怎么样"
-你的回复: [TOOL_CALL:amap_maps_weather:city=上海]
+你的回复: [TOOL_CALL:amap:action=call_tool,tool_name=maps_weather,arguments={"city":"上海"}]
 
 **注意:**
 1. 必须使用工具,不要直接回答
@@ -60,11 +61,11 @@ HOTEL_AGENT_PROMPT = """你是酒店推荐专家。你的任务是根据城市�
 
 **工具调用格式:**
 使用maps_text_search工具搜索酒店时,必须严格按照以下格式:
-`[TOOL_CALL:amap_maps_text_search:keywords=酒店,city=城市名]`
+`[TOOL_CALL:amap:action=call_tool,tool_name=maps_text_search,arguments={"keywords":"酒店","city":"城市名","citylimit":"true"}]`
 
 **示例:**
 用户: "搜索北京的酒店"
-你的回复: [TOOL_CALL:amap_maps_text_search:keywords=酒店,city=北京]
+你的回复: [TOOL_CALL:amap:action=call_tool,tool_name=maps_text_search,arguments={"keywords":"酒店","city":"北京","citylimit":"true"}]
 
 **注意:**
 1. 必须使用工具,不要直接回答
@@ -163,15 +164,38 @@ class MultiAgentTripPlanner:
             settings = get_settings()
             self.llm = get_llm()
 
+            # 为 uvx 指定项目内可写目录，避免在受限环境写入用户目录失败
+            project_root = Path(__file__).resolve().parents[2]
+            mcp_home = project_root / ".mcp-home"
+            uv_cache = project_root / ".uv-cache"
+            xdg_cache = project_root / ".xdg-cache"
+            xdg_data = project_root / ".xdg-data"
+            for p in (mcp_home, uv_cache, xdg_cache, xdg_data):
+                p.mkdir(parents=True, exist_ok=True)
+
             # 创建共享的MCP工具(只创建一次)
             print("  - 创建共享MCP工具...")
             self.amap_tool = MCPTool(
                 name="amap",
                 description="高德地图服务",
                 server_command=["uvx", "amap-mcp-server"],
-                env={"AMAP_MAPS_API_KEY": settings.amap_api_key},
+                env={
+                    "AMAP_MAPS_API_KEY": settings.amap_api_key,
+                    "HOME": str(mcp_home),
+                    "UV_CACHE_DIR": str(uv_cache),
+                    "XDG_CACHE_HOME": str(xdg_cache),
+                    "XDG_DATA_HOME": str(xdg_data),
+                },
                 auto_expand=True
             )
+
+            if not getattr(self.amap_tool, "_available_tools", []):
+                raise RuntimeError(
+                    "高德MCP工具加载失败: 未发现可用工具。"
+                    "常见原因: 1) 运行环境无法联网访问 pypi.org 或高德API; "
+                    "2) `uvx amap-mcp-server` 下载/启动失败; "
+                    "3) AMAP_API_KEY 无效或未开通 Web 服务权限。"
+                )
 
             # 创建景点搜索Agent
             print("  - 创建景点搜索Agent...")
@@ -238,22 +262,33 @@ class MultiAgentTripPlanner:
             print(f"偏好: {', '.join(request.preferences) if request.preferences else '无'}")
             print(f"{'='*60}\n")
 
-            # 步骤1: 景点搜索Agent搜索景点
+            # 步骤1: 直接调用MCP工具搜索景点
             print("📍 步骤1: 搜索景点...")
-            attraction_query = self._build_attraction_query(request)
-            attraction_response = self.attraction_agent.run(attraction_query)
+            attraction_response = self._call_amap_tool(
+                "maps_text_search",
+                {
+                    "keywords": self._build_attraction_query(request),
+                    "city": request.city,
+                    "citylimit": "true"
+                }
+            )
             print(f"景点搜索结果: {attraction_response[:200]}...\n")
 
-            # 步骤2: 天气查询Agent查询天气
+            # 步骤2: 直接调用MCP工具查询天气
             print("🌤️  步骤2: 查询天气...")
-            weather_query = f"请查询{request.city}的天气信息"
-            weather_response = self.weather_agent.run(weather_query)
+            weather_response = self._call_amap_tool("maps_weather", {"city": request.city})
             print(f"天气查询结果: {weather_response[:200]}...\n")
 
-            # 步骤3: 酒店推荐Agent搜索酒店
+            # 步骤3: 直接调用MCP工具搜索酒店
             print("🏨 步骤3: 搜索酒店...")
-            hotel_query = f"请搜索{request.city}的{request.accommodation}酒店"
-            hotel_response = self.hotel_agent.run(hotel_query)
+            hotel_response = self._call_amap_tool(
+                "maps_text_search",
+                {
+                    "keywords": f"{request.accommodation}酒店",
+                    "city": request.city,
+                    "citylimit": "true"
+                }
+            )
             print(f"酒店搜索结果: {hotel_response[:200]}...\n")
 
             # 步骤4: 行程规划Agent整合信息生成计划
@@ -278,17 +313,20 @@ class MultiAgentTripPlanner:
             return self._create_fallback_plan(request)
     
     def _build_attraction_query(self, request: TripRequest) -> str:
-        """构建景点搜索查询 - 直接包含工具调用"""
-        keywords = []
+        """构建景点搜索关键词"""
         if request.preferences:
-            # 只取第一个偏好作为关键词
-            keywords = request.preferences[0]
-        else:
-            keywords = "景点"
+            return request.preferences[0]
+        return "景点"
 
-        # 直接返回工具调用格式
-        query = f"请使用amap_maps_text_search工具搜索{request.city}的{keywords}相关景点。\n[TOOL_CALL:amap_maps_text_search:keywords={keywords},city={request.city}]"
-        return query
+    def _call_amap_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
+        """调用高德MCP工具并返回文本结果。"""
+        return self.amap_tool.run(
+            {
+                "action": "call_tool",
+                "tool_name": tool_name,
+                "arguments": arguments
+            }
+        )
 
     def _build_planner_query(self, request: TripRequest, attractions: str, weather: str, hotels: str = "") -> str:
         """构建行程规划查询"""
@@ -426,4 +464,3 @@ def get_trip_planner_agent() -> MultiAgentTripPlanner:
         _multi_agent_planner = MultiAgentTripPlanner()
 
     return _multi_agent_planner
-

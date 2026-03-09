@@ -1,5 +1,6 @@
 # HelloAgents框架
-hello-agents[protocols]>=0.2.4
+# 本项目依赖旧版 MCPTool API, 需使用 1.0.0 之前版本
+hello-agents[protocols]>=0.2.4,<1.0.0
 
 # FastAPI和相关依赖
 fastapi>=0.115.0
@@ -26,4 +27,3 @@ uv>=0.8.0
 
 # 其他工具
 python-dateutil>=2.8.2
-
